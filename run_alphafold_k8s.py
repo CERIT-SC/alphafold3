@@ -4,6 +4,16 @@ import pathlib
 from alphafold3.data.tools.k8s_utils import KubernetesExecutor
 from alphafold3.common import folding_input
 
+# GPU job resources. Large inputs are run with unified memory, which spills GPU
+# memory into host RAM, so they need more RAM and the GPUs with most memory.
+DEFAULT_GPU_JOB_MEMORY = ('64Gi', '128Gi')
+LARGE_INPUT_GPU_JOB_MEMORY = ('128Gi', '320Gi')
+LARGE_INPUT_GPU_PRODUCTS = ['NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition']
+
+def is_large_input() -> bool:
+  """Foldify enables unified memory only for large inputs."""
+  return os.environ.get('TF_FORCE_UNIFIED_MEMORY', '').strip().lower() in ('true', '1')
+
 def get_arg_value(args, arg):
   for i, a in enumerate(args):
     if a == arg:
@@ -60,7 +70,7 @@ def main():
   cpu_output = fold_inputs[0].sanitised_name()
   print(f"Processing fold input {fold_inputs[0].name}", flush=True)
 
-  executor = KubernetesExecutor()
+  executor = KubernetesExecutor(metrics_output=metrics_output or '')
 
   print("Starting CPU job", flush=True)
   cpu_job = executor.create_job(
@@ -92,7 +102,13 @@ def main():
   gpu_args = remove_args(cpu_args, ["--json_path", "--input_dir"])
   gpu_args.append(f"--json_path={os.path.join(output_root_dir, cpu_output, cpu_output)}_data.json")
   
+  large_input = is_large_input()
+  gpu_job_memory = LARGE_INPUT_GPU_JOB_MEMORY if large_input else DEFAULT_GPU_JOB_MEMORY
+  gpu_products = LARGE_INPUT_GPU_PRODUCTS if large_input else None
+
   print("Starting GPU job", flush=True)
+  if large_input:
+    print(f"Large input: GPU job restricted to {', '.join(gpu_products)} with memory request/limit {gpu_job_memory[0]}/{gpu_job_memory[1]}", flush=True)
   print("Waiting for resources...", flush=True)
   gpu_job = executor.create_job(
     name=f'{job_name}-gpu',
@@ -105,12 +121,13 @@ def main():
     env=get_env_vars(["K8S_NAMESPACE", "K8S_SERVICE_ACCOUNT", "K8S_IMAGE", "K8S_PVC_MOUNTS", "XLA_PYTHON_CLIENT_PREALLOCATE", "TF_FORCE_UNIFIED_MEMORY", "XLA_CLIENT_MEM_FRACTION"]),
     pvc_mounts=executor.parse_pvc_mounts(os.environ.get('K8S_PVC_MOUNTS', '')),
     cpu=('8', '16'),
-    memory=('64Gi', '128Gi'),
-    gpu=True
+    memory=gpu_job_memory,
+    gpu=True,
+    gpu_products=gpu_products
   )
-  
+
   try:
-    executor.wait_for_job_to_finish(gpu_job, True)
+    executor.wait_for_job_to_finish(gpu_job, True, print_metrics=True)
   except Exception as e:
     raise e
   finally:
