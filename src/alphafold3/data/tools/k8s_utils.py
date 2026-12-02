@@ -157,7 +157,6 @@ class KubernetesExecutor:
       env: list[dict[str, str]] | None = None,
       gpu: bool = False,
       gpu_mem: str = "40000",
-      gpu_products: list[str] | None = None,
       cpu: tuple[str, str] | None = None,
       memory: tuple[str, str] | None = None
     ) -> tuple[str, str]:
@@ -250,30 +249,18 @@ class KubernetesExecutor:
     if gpu:
       job.spec.template.spec.containers[0].resources.requests["nvidia.com/gpu"] = 1
       job.spec.template.spec.containers[0].resources.limits["nvidia.com/gpu"] = 1
-
-      match_expressions = [
-          kubernetes.client.V1NodeSelectorRequirement(
-            key="nvidia.com/gpu.memory",
-            operator="Gt",
-            values=[gpu_mem]
-          )
-      ]
-      # Optionally restrict the job to specific GPU models
-      if gpu_products:
-        match_expressions.append(
-            kubernetes.client.V1NodeSelectorRequirement(
-              key="nvidia.com/gpu.product",
-              operator="In",
-              values=list(gpu_products)
-            )
-        )
-
       job.spec.template.spec.affinity = kubernetes.client.V1Affinity(
         node_affinity=kubernetes.client.V1NodeAffinity(
             required_during_scheduling_ignored_during_execution=kubernetes.client.V1NodeSelector(
                 node_selector_terms=[
                     kubernetes.client.V1NodeSelectorTerm(
-                        match_expressions=match_expressions
+                        match_expressions=[
+                            kubernetes.client.V1NodeSelectorRequirement(
+                              key="nvidia.com/gpu.memory",
+                              operator="Gt",
+                              values=[gpu_mem]
+                            )
+                        ]
                     )
                 ]
             )

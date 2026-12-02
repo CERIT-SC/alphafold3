@@ -1,18 +1,68 @@
+import dataclasses
 import os
 import sys
 import pathlib
 from alphafold3.data.tools.k8s_utils import KubernetesExecutor
 from alphafold3.common import folding_input
 
-# GPU job resources. Large inputs are run with unified memory, which spills GPU
-# memory into host RAM, so they need more RAM and the GPUs with most memory.
-DEFAULT_GPU_JOB_MEMORY = ('64Gi', '128Gi')
-LARGE_INPUT_GPU_JOB_MEMORY = ('128Gi', '320Gi')
-LARGE_INPUT_GPU_PRODUCTS = ['NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition']
 
-def is_large_input() -> bool:
-  """Foldify enables unified memory only for large inputs."""
-  return os.environ.get('TF_FORCE_UNIFIED_MEMORY', '').strip().lower() in ('true', '1')
+@dataclasses.dataclass(frozen=True)
+class GpuTier:
+  """GPU job resources for inputs up to max_tokens tokens."""
+  name: str
+  max_tokens: int | None  # None means no upper limit
+  gpu_mem: str  # nvidia.com/gpu.memory of the node must be greater (MiB)
+  memory: tuple[str, str]  # RAM request, limit
+  unified_memory: bool = False
+
+
+# Rough practical limits per GPU memory. GPUs with 24 GB are not listed, as
+# they cannot be requested as whole GPUs in the cluster. Inputs above 5,000
+# tokens run with unified memory, which spills GPU memory into host RAM, so
+# they need more RAM and the GPUs with the most memory (H100 NVL, RTX PRO 6000).
+GPU_TIERS = (
+    GpuTier('48GB', max_tokens=3000, gpu_mem='40000', memory=('64Gi', '128Gi')),
+    GpuTier('80GB', max_tokens=5000, gpu_mem='80000', memory=('64Gi', '128Gi')),
+    GpuTier('94GB+UM', max_tokens=None, gpu_mem='90000', memory=('128Gi', '320Gi'), unified_memory=True),
+)
+
+UNIFIED_MEMORY_ENV = {
+    'XLA_PYTHON_CLIENT_PREALLOCATE': 'false',
+    'TF_FORCE_UNIFIED_MEMORY': 'true',
+    'XLA_CLIENT_MEM_FRACTION': '3.2',
+}
+# XLA autotuning crashes with CUDA_ERROR_ILLEGAL_ADDRESS on large inputs with
+# unified memory (seen on RTX PRO 6000 with 6,404 tokens), so it is disabled.
+UNIFIED_MEMORY_XLA_FLAGS = '--xla_gpu_autotune_level=0'
+
+POLYMER_CHAIN_TYPES = (folding_input.ProteinChain, folding_input.RnaChain, folding_input.DnaChain)
+
+
+def count_tokens(fold_input: folding_input.Input) -> int:
+  """Approximate the token count as the number of polymer residues.
+
+  Each copy of a chain is a separate chain in the input. Ligands are not
+  counted. Foldify shows a notice using the same count (inputSize.ts).
+  """
+  return sum(len(chain.sequence) for chain in fold_input.chains if isinstance(chain, POLYMER_CHAIN_TYPES))
+
+
+def select_gpu_tier(tokens: int) -> GpuTier:
+  for tier in GPU_TIERS:
+    if tier.max_tokens is None or tokens <= tier.max_tokens:
+      return tier
+  return GPU_TIERS[-1]
+
+
+def get_gpu_tier_env(tier: GpuTier) -> list[dict[str, str]]:
+  if not tier.unified_memory:
+    return []
+
+  env = [{"name": name, "value": value} for name, value in UNIFIED_MEMORY_ENV.items()]
+  # Setting XLA_FLAGS replaces the image default, so keep the existing flags
+  xla_flags = f"{os.environ.get('XLA_FLAGS', '')} {UNIFIED_MEMORY_XLA_FLAGS}".strip()
+  env.append({"name": "XLA_FLAGS", "value": xla_flags})
+  return env
 
 def get_arg_value(args, arg):
   for i, a in enumerate(args):
@@ -102,13 +152,13 @@ def main():
   gpu_args = remove_args(cpu_args, ["--json_path", "--input_dir"])
   gpu_args.append(f"--json_path={os.path.join(output_root_dir, cpu_output, cpu_output)}_data.json")
   
-  large_input = is_large_input()
-  gpu_job_memory = LARGE_INPUT_GPU_JOB_MEMORY if large_input else DEFAULT_GPU_JOB_MEMORY
-  gpu_products = LARGE_INPUT_GPU_PRODUCTS if large_input else None
+  tokens = count_tokens(fold_inputs[0])
+  tier = select_gpu_tier(tokens)
+  gpu_env = get_env_vars(["K8S_NAMESPACE", "K8S_SERVICE_ACCOUNT", "K8S_IMAGE", "K8S_PVC_MOUNTS"]) + get_gpu_tier_env(tier)
 
   print("Starting GPU job", flush=True)
-  if large_input:
-    print(f"Large input: GPU job restricted to {', '.join(gpu_products)} with memory request/limit {gpu_job_memory[0]}/{gpu_job_memory[1]}", flush=True)
+  print(f"Input has {tokens} tokens, using GPU tier {tier.name}: GPU memory > {tier.gpu_mem} MiB, "
+        f"memory request/limit {tier.memory[0]}/{tier.memory[1]}, unified memory {'on' if tier.unified_memory else 'off'}", flush=True)
   print("Waiting for resources...", flush=True)
   gpu_job = executor.create_job(
     name=f'{job_name}-gpu',
@@ -118,12 +168,12 @@ def main():
     image=os.environ.get('K8S_IMAGE', ''),
     command=['python'],
     args=["run_alphafold.py"] + gpu_args + ["--norun_data_pipeline"],
-    env=get_env_vars(["K8S_NAMESPACE", "K8S_SERVICE_ACCOUNT", "K8S_IMAGE", "K8S_PVC_MOUNTS", "XLA_PYTHON_CLIENT_PREALLOCATE", "TF_FORCE_UNIFIED_MEMORY", "XLA_CLIENT_MEM_FRACTION"]),
+    env=gpu_env,
     pvc_mounts=executor.parse_pvc_mounts(os.environ.get('K8S_PVC_MOUNTS', '')),
     cpu=('8', '16'),
-    memory=gpu_job_memory,
+    memory=tier.memory,
     gpu=True,
-    gpu_products=gpu_products
+    gpu_mem=tier.gpu_mem
   )
 
   try:
